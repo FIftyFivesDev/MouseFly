@@ -4,6 +4,8 @@ Fly planes and helicopters in GTA VI with your mouse. The mouse is a real analog
 
 **Version 1.0.0.** Controls, settings, known problems and troubleshooting are in [README.txt](README.txt).
 
+For official truekeys on Tequila Native, see the [optional MouseFly TrueKeys add-on](README-truekeys.md).
+
 ## Install
 
 1. Install VISE in Tequila and close the game.

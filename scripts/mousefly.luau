@@ -40,15 +40,16 @@ local function call(name: string, sig: string, ...: any): (any, any, any)
     return nil, nil, nil
 end
 local PAGE = 0x4D4600000000
-type Dll = { state: number, x: number, y: number, pad: number, steering: boolean, version: number, rev: number, len_b: number, len_c: number, done: number, failed: number, restart: boolean }
+type Dll = { state: number, x: number, y: number, pad: number, steering: boolean, version: number, rev: number, len_b: number, len_c: number, done: number, failed: number, restart: boolean, truekeys: boolean }
 local function dll(): Dll?
-    local ok, b = pcall(vise.memory.read, PAGE, 68)
+    local ok, b = pcall(vise.memory.read, PAGE, 72)
     if not ok or type(b) ~= "buffer" or buffer.readstring(b, 0, 8) ~= "MOUSEFL2" then
         return nil
     end
     return { state = buffer.readi32(b, 20), x = buffer.readi32(b, 24) / 1000, y = buffer.readi32(b, 28) / 1000,
         pad = buffer.readi32(b, 32), steering = buffer.readi32(b, 36) ~= 0, version = buffer.readi32(b, 40),
-        rev = buffer.readi32(b, 44), len_b = buffer.readi32(b, 48), len_c = buffer.readi32(b, 52), done = buffer.readi32(b, 56), failed = buffer.readi32(b, 60), restart = buffer.readi32(b, 64) ~= 0 }
+        rev = buffer.readi32(b, 44), len_b = buffer.readi32(b, 48), len_c = buffer.readi32(b, 52), done = buffer.readi32(b, 56), failed = buffer.readi32(b, 60), restart = buffer.readi32(b, 64) ~= 0,
+        truekeys = buffer.readi32(b, 40) >= 9 and buffer.readi32(b, 68) ~= 0 }
 end
 
 -- Options (F4, Mods) ---------------------------------------------------------------------------
@@ -271,11 +272,11 @@ end
 -- The DLL reads this line from the script's own storage file. It has to change once a second, or the mouse goes back to the camera.
 local beat, sent, sent_at = math.floor(vise.time.now()) % 1000000, "", -10
 -- mode: 0 the mouse is the game's, 1 it is the stick, 2 it is the game's and the stick stays as it is, 3 only up and down are the stick
-local function tell(mode: number, kind: string?)
+local function tell(mode: number, kind: string?, truekeys: boolean?)
     local now = vise.time.clock()
     local ms = BACK[if kind == "heli" then back_heli else back][2]
     local what = string.format("%d %d %d %d %d %d", mode, SENS[sens_roll][2], ms, if opt.invert then 1 else 0, if opt.look then 1 else 0, if ms == 0 then DEAD_STAYS else DEAD)
-    what ..= "/" .. look_key .. " " .. SENS[sens_nose][2]
+    what ..= "/" .. look_key .. " " .. SENS[sens_nose][2] .. " " .. (if truekeys then 1 else 0)
     if what == sent and (mode == 0 or now - sent_at < 1) then
         return
     end
@@ -518,6 +519,7 @@ end
 -- Flying -----------------------------------------------------------------------------------------
 local kind_of: { [string]: string } = {}
 local ROLL, PITCH = vise.joaat("INPUT_VEH_FLY_ROLL_LR"), vise.joaat("INPUT_VEH_FLY_PITCH_UD")
+local PLANE_ROLL, PLANE_PITCH = vise.joaat("INPUT_VEH_PLANE_ROLL_LR"), vise.joaat("INPUT_VEH_PLANE_PITCH_UD")
 local active, paused = false, false
 vise.events.on("mousefly.pause", function(on: any)
     paused = on == true
@@ -732,6 +734,12 @@ vise.on_tick(function(dt: number)
     end
     -- Getting in: say it if the keys are in each other's way, and again if that changes in the air.
     local wrong = if no_keys_yet() then SETUP else table.concat(problems, ".  ")
+    local d = dll()
+    local drone = is_drone(veh)
+    local truekeys_flight = d ~= nil and d.truekeys and (k == "plane" or (k == "heli" and not drone))
+    if truekeys_flight then
+        wrong = ""
+    end
     if known and (veh ~= told_in or wrong ~= told) then
         told_in, told = veh, wrong
         if wrong ~= "" and capture == nil and waiting_for == 0 then
@@ -746,8 +754,7 @@ vise.on_tick(function(dt: number)
         stop("switched off")
         return
     end
-    local d = dll()
-    if d == nil or d.state ~= 1 or d.pad < 0 then
+    if d == nil or d.state ~= 1 or (d.pad < 0 and not truekeys_flight) then
         local why = if d == nil then "MouseFly.dll is not loaded: it belongs in mods, and needs a game start" elseif d.pad < 0 then "SDL refused the pad"
             elseif d.state == 0 then "MouseFly.dll is still starting" else "the mouse was not found"
         if not reported[why] then
@@ -759,12 +766,12 @@ vise.on_tick(function(dt: number)
     end
     if not active or veh ~= flown then
         active, checks, check_in, flown = true, 0, 0, veh
-        log("on: " .. k)
+        log("on: " .. k .. (if truekeys_flight then " (truekeys mouse and stick)" else ""))
     end
     -- The weapon wheel needs the mouse. (DLLs before 7 cannot hold the stick meanwhile: there it goes to the middle.)
-    local wheel = down(wheel_keys)
+    local wheel = if truekeys_flight then vise.input.is_down(9) else down(wheel_keys)
     -- A drone turns to where the camera looks (measured), so it needs left and right there.
-    tell(if wheel then (if d.version >= 7 then 2 else 0) elseif d.version >= 8 and is_drone(veh) then 3 else 1, k)
+    tell(if wheel then (if d.version >= 7 then 2 else 0) elseif d.version >= 8 and drone then 3 else 1, k, truekeys_flight)
     watch_fire(veh, dt)
     watch_engine(veh, dt)
     watch_walking(dt)
@@ -779,8 +786,12 @@ vise.on_tick(function(dt: number)
         check_in = 1
         local pitch, roll = call("ENTITY::GET_ENTITY_ROTATION", "h,i32->v3", veh, 2)
         local speed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
+        local roll_action, pitch_action = ROLL, PITCH
+        if truekeys_flight and k == "plane" then
+            roll_action, pitch_action = PLANE_ROLL, PLANE_PITCH
+        end
         log(string.format("check: stick %.2f %.2f, game reads %.2f %.2f, nose %.0f roll %.0f deg, speed %.0f, W %s throttle %.2f", d.x, d.y,
-            call("PAD::GET_CONTROL_NORMAL", "i32,u32->f32", 0, ROLL) or 0, call("PAD::GET_CONTROL_NORMAL", "i32,u32->f32", 0, PITCH) or 0,
+            call("PAD::GET_CONTROL_NORMAL", "i32,u32->f32", 0, roll_action) or 0, call("PAD::GET_CONTROL_NORMAL", "i32,u32->f32", 0, pitch_action) or 0,
             math.deg(pitch or 0), math.deg(roll or 0), speed or 0, tostring(vise.input.is_down("W")), call("PAD::GET_CONTROL_NORMAL", "i32,u32->f32", 0, GAS) or 0))
     end
 end)
