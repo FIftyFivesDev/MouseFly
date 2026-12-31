@@ -23,6 +23,7 @@ typedef struct {
     volatile LONG bind_done;     // the number of the last order carried out
     volatile LONG bind_error;    // 0, or Windows' error of it
     volatile LONG restart;       // controls.ini is not what it was when the game started
+    volatile LONG truekeys;      // the truekeys mouse and stick callbacks are connected
 } Shared;
 #define SHARED_ADDR ((LPVOID)(ULONG_PTR)0x4D4600000000ULL)
 #define PAGE_BYTES 0x10000
@@ -38,6 +39,9 @@ static RawData g_next;
 static Shared *g_page;
 static wchar_t g_file[MAX_PATH], g_root[MAX_PATH];
 static volatile LONG g_fly, g_gain = 3000, g_gain_y = 3000, g_back = 400, g_invert, g_look = 1, g_dead, g_look_key = VK_RBUTTON; // from the script
+static volatile LONG g_use_truekeys;
+static volatile LONG g_bridge_x, g_bridge_y;
+static volatile LONG64 g_bridge_stick;
 
 // The place where a module keeps the address of a function it imports.
 static void **import_slot(HMODULE module, const char *dll, const char *fn) {
@@ -96,29 +100,41 @@ static BOOL g_test;
 static volatile LONG g_test_rmb;
 static BOOL looking(void) { return g_look && (g_test ? g_test_rmb != 0 : (GetAsyncKeyState((int)g_look_key) & 0x8000) != 0); }
 
-// Tequila's SDL thread asks for the pad's state, some hundred times a second.
-static void update(void *unused) {
-    static double x, y;
-    static LONG mx, my;
-    static LARGE_INTEGER last;
-    static ULONGLONG checked;
-    static BOOL menu, checked_in;
+typedef struct {
+    double x, y;
+    LONG mx, my;
+    LARGE_INTEGER last;
+    ULONGLONG checked;
+    BOOL menu, checked_in;
+} Stick;
+
+static BOOL game_focused(void) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+static BOOL bridge_flight(void) {
+    return g_page->truekeys && g_use_truekeys;
+}
+
+static void update_stick(Stick *stick, LONG nx, LONG ny, LONG mode, BOOL bridge) {
     LARGE_INTEGER now, f;
-    (void)unused;
-    if (!g_joy) return;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&f);
-    double dt = last.QuadPart ? (double)(now.QuadPart - last.QuadPart) / (double)f.QuadPart : 0;
-    last = now;
+    double dt = stick->last.QuadPart ? (double)(now.QuadPart - stick->last.QuadPart) / (double)f.QuadPart : 0;
+    stick->last = now;
     if (dt > 0.1) dt = 0.1;
     ULONGLONG t = GetTickCount64();
-    if (!g_test && t - checked > 50) { checked = t; menu = pointer_visible(); }
-    LONG nx = g_page->x, ny = g_page->y;
-    if (!checked_in) { checked_in = TRUE; mx = nx; my = ny; } // first look: the steps made on foot do not count
-    double dx = (double)(nx - mx), dy = (double)(ny - my);
-    mx = nx; my = ny;
-    BOOL hold = g_fly == 2, half = g_fly == 3, fly = g_fly && (hold || !menu), steer = fly && !hold && !looking();
-    InterlockedExchange(&g_page->steering, steer ? (half ? 2 : 1) : 0);
+    if (!g_test && t - stick->checked > 50) {
+        stick->checked = t;
+        stick->menu = pointer_visible();
+    }
+    if (!stick->checked_in) { stick->checked_in = TRUE; stick->mx = nx; stick->my = ny; }
+    double dx = (LONG)((DWORD)nx - (DWORD)stick->mx), dy = (LONG)((DWORD)ny - (DWORD)stick->my);
+    stick->mx = nx; stick->my = ny;
+    BOOL hold = mode == 2, half = mode == 3, fly = mode && (hold || !stick->menu), steer = fly && !hold && !looking();
+    double x = stick->x, y = stick->y;
     if (!fly) x = y = 0;
     else {
         double keep = g_back > 0 ? exp(-dt * 1000.0 / g_back) : 1; // 0: it stays where it is put
@@ -132,13 +148,57 @@ static void update(void *unused) {
         double r = sqrt(x * x + y * y);
         if (r > 1) { x /= r; y /= r; }
     }
+    stick->x = x; stick->y = y;
     // The game's dead zone, stepped over.
     double r = sqrt(x * x + y * y), k = r > 0.005 ? (g_dead / 1000.0 + (1 - g_dead / 1000.0) * r) / r : 0;
     double ox = x * k, oy = y * k;
-    g_page->sx = (LONG)lround(ox * 1000);
-    g_page->sy = (LONG)lround(oy * 1000);
-    g_set_axis(g_joy, 0, (SHORT)lround(ox * 32767));
-    g_set_axis(g_joy, 1, (SHORT)lround(oy * 32767)); // SDL's down is the stick pulled back: nose up
+    if (bridge || !bridge_flight()) {
+        InterlockedExchange(&g_page->steering, steer ? (half ? 2 : 1) : 0);
+        g_page->sx = (LONG)lround(ox * 1000);
+        g_page->sy = (LONG)lround(oy * 1000);
+    }
+    if (bridge) {
+        // Two signed SDL-scale axes, plus bit 32 to distinguish an active centered stick.
+        LONG64 packed = fly ? ((LONG64)1 << 32) | (WORD)(SHORT)lround(ox * 32767)
+            | ((LONG64)(WORD)(SHORT)lround(oy * 32767) << 16) : 0;
+        InterlockedExchange64(&g_bridge_stick, packed);
+    } else {
+        g_set_axis(g_joy, 0, (SHORT)lround(ox * 32767));
+        g_set_axis(g_joy, 1, (SHORT)lround(oy * 32767)); // down is nose up
+    }
+}
+
+// Tequila's SDL thread asks for the pad's state, some hundred times a second.
+static void update(void *unused) {
+    static Stick stick;
+    (void)unused;
+    if (g_joy) update_stick(&stick, g_page->x, g_page->y, bridge_flight() ? 0 : g_fly, FALSE);
+}
+
+__declspec(dllexport) BOOL WINAPI mousefly_truekeys_connect_v1(void) {
+    if (!g_page) return FALSE;
+    InterlockedExchange(&g_page->truekeys, 1);
+    return TRUE;
+}
+
+__declspec(dllexport) void WINAPI mousefly_truekeys_disconnect_v1(void) {
+    if (!g_page) return;
+    InterlockedExchange(&g_page->truekeys, 0);
+    InterlockedExchange64(&g_bridge_stick, 0);
+}
+
+// 0: camera owns both axes, 1: MouseFly owns both, 2: MouseFly owns only vertical motion.
+__declspec(dllexport) LONG WINAPI mousefly_truekeys_mouse_v1(LONG dx, LONG dy) {
+    LONG mode = g_fly;
+    if (!bridge_flight() || (mode != 1 && mode != 3) || !g_page->steering || looking()
+        || (!g_test && !game_focused())) return 0;
+    if (mode == 1) InterlockedExchangeAdd(&g_bridge_x, dx);
+    InterlockedExchangeAdd(&g_bridge_y, dy);
+    return mode == 3 ? 2 : 1;
+}
+
+__declspec(dllexport) LONG64 WINAPI mousefly_truekeys_stick_v1(void) {
+    return bridge_flight() && g_fly ? InterlockedCompareExchange64(&g_bridge_stick, 0, 0) : 0;
 }
 
 static void add_pad(void) {
@@ -161,7 +221,7 @@ static void add_pad(void) {
 // ---------------------------------------------------------------- the mouse
 static UINT WINAPI counted(HRAWINPUT h, UINT what, LPVOID to, PUINT size, UINT header) {
     UINT got = g_next(h, what, to, size, header);
-    if (what == RID_INPUT && to && got != (UINT)-1 && got >= MOUSE_PACKET) {
+    if (!bridge_flight() && what == RID_INPUT && to && got != (UINT)-1 && got >= MOUSE_PACKET) {
         RAWINPUT r;
         memcpy(&r, to, MOUSE_PACKET);
         if (r.header.dwType == RIM_TYPEMOUSE && !(r.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
@@ -318,7 +378,7 @@ static void show_files(void) {
 }
 
 // ---------------------------------------------------------------- what the script says
-// scripts\.data\mousefly.json, "fly": "<0 off, 1 on, 2 hold, 3 on, but left and right stay the camera's (a drone turns to it)> <roll gain> <back> <invert> <look> <dead zone> <beat> <look key> <nose gain>",
+// scripts\.data\mousefly.json, "fly": "<0 off, 1 on, 2 hold, 3 on, but left and right stay the camera's (a drone turns to it)> <roll gain> <back> <invert> <look> <dead zone> <beat> <look key> <nose gain> <use truekeys>",
 // "bind": an order for carry_out
 static BOOL string_of(const char *json, const char *name, char *to, size_t room) {
     const char *p = strstr(json, name), *end;
@@ -345,15 +405,16 @@ static void read_script(void) {
     }
     begun = TRUE;
     if (have && string_of(text, "\"fly\"", line, sizeof seen) && strcmp(line, seen)) {
-        int on, gain, back, invert, look, dead, beat, key = VK_RBUTTON, gain_y = 0;
-        if (sscanf(line, "%d %d %d %d %d %d %d %d %d", &on, &gain, &back, &invert, &look, &dead, &beat, &key, &gain_y) >= 7) {
+        int on, gain, back, invert, look, dead, beat, key = VK_RBUTTON, gain_y = 0, use_truekeys = 0;
+        if (sscanf(line, "%d %d %d %d %d %d %d %d %d %d", &on, &gain, &back, &invert, &look, &dead, &beat, &key, &gain_y, &use_truekeys) >= 7) {
             BOOL first = !seen[0]; // left over from the last game: wait for a new one
             strcpy(seen, line);
             if (!first || g_test) {
                 changed = now;
                 g_gain = gain; g_gain_y = gain_y > 0 ? gain_y : gain; g_back = back; g_invert = invert; g_look = look; g_dead = dead;
                 if (key > 0 && key < 255) g_look_key = key;
-                if (on && !g_joy && !g_page->pad) add_pad();
+                InterlockedExchange(&g_use_truekeys, use_truekeys != 0);
+                if (on && !bridge_flight() && !g_joy && !g_page->pad) add_pad();
                 g_fly = on;
             }
         }
@@ -367,7 +428,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     g_page = (Shared *)VirtualAlloc(SHARED_ADDR, PAGE_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!g_page) return 1;
     memcpy(g_page->tag, "MOUSEFL2", 8);
-    g_page->version = 8;
+    g_page->version = 9;
     HMODULE host = NULL;
     for (int i = 0; i < 3000 && !(host = GetModuleHandleW(L"tequila_native.dll")); i++) Sleep(100); // 5 minutes
     if (!host) { g_page->state = 2; return 0; } // the classic launcher: not supported
@@ -377,7 +438,25 @@ static DWORD WINAPI worker(LPVOID unused) {
     if (!slot || !slot_ready(slot)) { g_page->state = 2; return 0; }
     g_next = (RawData)*slot;
     g_page->state = slot_set(slot, (void *)counted) ? 1 : 2;
-    while (g_page->state == 1) { read_script(); show_files(); Sleep(g_test ? 10 : 50); }
+    Stick bridge = {0};
+    ULONGLONG files_checked = 0;
+    while (g_page->state == 1) {
+        read_script();
+        if (g_page->truekeys) {
+            BOOL use_truekeys = bridge_flight();
+            if (use_truekeys || bridge.checked_in) {
+                LONG mode = use_truekeys && (g_test || game_focused()) ? g_fly : 0;
+                update_stick(&bridge, g_bridge_x, g_bridge_y, mode, TRUE);
+                if (!use_truekeys) bridge = (Stick){0};
+            }
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now - files_checked >= 50) {
+            show_files();
+            files_checked = now;
+        }
+        Sleep(g_page->truekeys || g_test ? 10 : 50);
+    }
     return 0;
 }
 
