@@ -1,5 +1,5 @@
 --!strict
--- MouseFly 1.0.0: fly planes and helicopters with the mouse. Single-player only.
+-- MouseFly 1.0.1: fly planes and helicopters with the mouse. Single-player only.
 --   Mouse   is the stick: the game moves elevator and ailerons itself
 --   RMB     held: the mouse looks around as usual
 --   Tab     held: the mouse is on the weapon wheel
@@ -9,15 +9,16 @@
 -- (nose, roll, yaw, gear in bindings.ini) are only read, to find conflicts.
 -- MouseFly.dll (in mods) makes the mouse a pad's left stick. This script only tells it when the player is flying and how he
 -- wants it. It never touches the camera or the way the aircraft flies: centring the view is the game's own option.
-local VERSION = "1.0.0"
+local VERSION = "1.0.1"
 local TAG = "mousefly: "
 local SEAT_SIG = "h,i32->h"
 local MenuBridge = require("menu_bridge")
 
 local SENS: { { any } } = { { "Lowest", 1000 }, { "Low", 2000 }, { "Medium", 4000 }, { "High", 7000 }, { "Very high", 12000 } } -- millionths of the full stick per mouse step
 local BACK: { { any } } = { { "Quick", 400 }, { "Normal", 1500 }, { "Slow", 4000 }, { "Stays", 0 } } -- ms; 400 as the normal one felt cut off after small movements
-local DEAD = 200 -- thousandths of the stick that the game ignores (measured: 0.37 reads 0.23, 0.15 reads 0)
-local DEAD_STAYS = 170 -- a little less for a stick that stays: a small middle that is easy to find again
+-- The game itself ignores the first 205 thousandths of the stick (measured, 51 samples). The DLL skips as much as is given here;
+-- what is left of the 205 is the dead zone that the player feels: none, 4, 8 or 15 % of the way.
+local DEAD: { { any } } = { { "None", 205 }, { "Small", 172 }, { "Medium", 136 }, { "Large", 65 } }
 
 local function log(m: string)
     vise.log(TAG .. m)
@@ -63,6 +64,8 @@ local function level(name: string, list: { any }, default: number): number
 end
 -- A helicopter levels out as soon as the stick is in the middle, so its stick stays where it is put.
 local back, back_heli = level("back", BACK, 2), level("back_heli", BACK, 4)
+-- A stick that stays is easier to bring back to the middle with a small dead zone.
+local dead, dead_heli = level("dead", DEAD, 1), level("dead_heli", DEAD, 2)
 -- Up to 0.11 there was one sensitivity, without Lowest. It becomes the nose's; roll starts one step lower, for that was too much.
 local once = vise.storage.get("sens")
 local was: number = if type(once) == "number" and SENS[once + 1] ~= nil then once + 1 else 3
@@ -274,7 +277,7 @@ local beat, sent, sent_at = math.floor(vise.time.now()) % 1000000, "", -10
 local function tell(mode: number, kind: string?)
     local now = vise.time.clock()
     local ms = BACK[if kind == "heli" then back_heli else back][2]
-    local what = string.format("%d %d %d %d %d %d", mode, SENS[sens_roll][2], ms, if opt.invert then 1 else 0, if opt.look then 1 else 0, if ms == 0 then DEAD_STAYS else DEAD)
+    local what = string.format("%d %d %d %d %d %d", mode, SENS[sens_roll][2], ms, if opt.invert then 1 else 0, if opt.look then 1 else 0, DEAD[if kind == "heli" then dead_heli else dead][2])
     what ..= "/" .. look_key .. " " .. SENS[sens_nose][2]
     if what == sent and (mode == 0 or now - sent_at < 1) then
         return
@@ -475,6 +478,8 @@ do
     cycle("sens_nose", "Nose sensitivity", "Click to change how strongly up / down on the mouse moves the nose. Default: Medium.", SENS, function() return sens_nose end, function(n) sens_nose = n end)
     cycle("back", "Stick return in planes", "Click to change how fast the stick goes back to the middle. Stays: it remains where you put it. Default: Normal.", BACK, function() return back end, function(n) back = n end)
     cycle("back_heli", "Stick return in helicopters", "Stays: the helicopter keeps flying the way you pushed; move the mouse back to level out. Default: Stays.", BACK, function() return back_heli end, function(n) back_heli = n end)
+    cycle("dead", "Dead zone in planes", "Click to change how far the mouse moves from the middle before the plane reacts. Default: None.", DEAD, function() return dead end, function(n) dead = n end)
+    cycle("dead_heli", "Dead zone in helicopters", "The same for helicopters and drones. Small makes it easier to find the middle again. Default: Small.", DEAD, function() return dead_heli end, function(n) dead_heli = n end)
     toggle("look", "Key for looking around", "ON: while it is held (RMB, or what you set) the mouse looks instead of steering.")
     keys_page = bridge:add_menu("mouseflykeys", "Mouse Fly keys", "The keys of this mod. Click a line, then press the new key. Yaw, roll, nose and gear are the launcher's: change them in Tequila. The check covers both.")
     keys_page:add_action("key_check", "Key check", "Click to read what is wrong.", function()

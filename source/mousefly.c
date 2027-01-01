@@ -1,4 +1,4 @@
-// MouseFly.dll 1.0.0: the mouse as an analog stick while mousefly.luau says that the player is flying.
+// MouseFly.dll 1.0.1: the mouse as an analog stick while mousefly.luau says that the player is flying.
 // Tequila's native version reads all pads through SDL3.dll. This adds a virtual pad there whose left stick is the mouse, so
 // the game moves elevator and ailerons itself. It stands at Tequila's import of GetRawInputData to count the mouse steps, and
 // takes them out of the packet while steering, so that the camera stays where it is.
@@ -133,7 +133,7 @@ static void update(void *unused) {
         if (r > 1) { x /= r; y /= r; }
     }
     // The game's dead zone, stepped over.
-    double r = sqrt(x * x + y * y), k = r > 0.005 ? (g_dead / 1000.0 + (1 - g_dead / 1000.0) * r) / r : 0;
+    double r = sqrt(x * x + y * y), k = r > 0.0005 ? (g_dead / 1000.0 + (1 - g_dead / 1000.0) * r) / r : 0;
     double ox = x * k, oy = y * k;
     g_page->sx = (LONG)lround(ox * 1000);
     g_page->sy = (LONG)lround(oy * 1000);

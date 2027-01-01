@@ -2,7 +2,7 @@
 
 Fly planes and helicopters in GTA VI with your mouse. The mouse is a real analog stick, so the game itself moves the elevator and ailerons. Hold the right mouse button to look around. A script mod for VISE, only for the Tequila launcher (native engine). Single player only.
 
-**Version 1.0.0.** Controls, settings, known problems and troubleshooting are in [README.txt](README.txt).
+**Version 1.0.1.** Controls, settings, known problems and troubleshooting are in [README.txt](README.txt).
 
 ## Install
 

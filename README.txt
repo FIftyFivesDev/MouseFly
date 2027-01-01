@@ -1,4 +1,4 @@
-Mouse Fly for Tequila 1.0.0
+Mouse Fly for Tequila 1.0.1
 ===========================
 
 Fly planes and helicopters in GTA VI with your mouse. The mouse is a real analog stick, so
@@ -42,6 +42,8 @@ SETTINGS (F4 > Extensions & Custom Menus > Mouse Fly)
 - Nose sensitivity               Lowest, Low, Medium (default), High, Very high
 - Stick return in planes         Quick, Normal (default), Slow, Stays
 - Stick return in helicopters    Quick, Normal, Slow, Stays (default)
+- Dead zone in planes            None (default), Small, Medium, Large
+- Dead zone in helicopters       None, Small (default), Medium, Large   (drones too)
 - Key for looking around         default ON
 These apply at once and are saved. Fast jets feel better with a low roll sensitivity.
 
@@ -105,6 +107,9 @@ SOURCE AND UPDATES
 https://github.com/FIftyFivesDev/MouseFly
 
 CHANGES
+1.0.1  New: adjustable dead zone, separate for planes and helicopters, with None.
+       Very small mouse movements now count too.
+       To update, close the game and replace both files. Your settings stay.
 1.0.0  First release.
 
 This mod contains:
