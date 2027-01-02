@@ -1,5 +1,5 @@
 --!strict
--- MouseFly 1.0.1: fly planes and helicopters with the mouse. Single-player only.
+-- MouseFly 1.0.2: fly planes and helicopters with the mouse. Single-player only.
 --   Mouse   is the stick: the game moves elevator and ailerons itself
 --   RMB     held: the mouse looks around as usual
 --   Tab     held: the mouse is on the weapon wheel
@@ -9,7 +9,7 @@
 -- (nose, roll, yaw, gear in bindings.ini) are only read, to find conflicts.
 -- MouseFly.dll (in mods) makes the mouse a pad's left stick. This script only tells it when the player is flying and how he
 -- wants it. It never touches the camera or the way the aircraft flies: centring the view is the game's own option.
-local VERSION = "1.0.1"
+local VERSION = "1.0.2"
 local TAG = "mousefly: "
 local SEAT_SIG = "h,i32->h"
 local MenuBridge = require("menu_bridge")
@@ -41,15 +41,15 @@ local function call(name: string, sig: string, ...: any): (any, any, any)
     return nil, nil, nil
 end
 local PAGE = 0x4D4600000000
-type Dll = { state: number, x: number, y: number, pad: number, steering: boolean, version: number, rev: number, len_b: number, len_c: number, done: number, failed: number, restart: boolean }
+type Dll = { state: number, x: number, y: number, pad: number, steering: boolean, version: number, rev: number, len_b: number, len_c: number, done: number, failed: number, restart: boolean, blind: boolean }
 local function dll(): Dll?
-    local ok, b = pcall(vise.memory.read, PAGE, 68)
+    local ok, b = pcall(vise.memory.read, PAGE, 72)
     if not ok or type(b) ~= "buffer" or buffer.readstring(b, 0, 8) ~= "MOUSEFL2" then
         return nil
     end
     return { state = buffer.readi32(b, 20), x = buffer.readi32(b, 24) / 1000, y = buffer.readi32(b, 28) / 1000,
         pad = buffer.readi32(b, 32), steering = buffer.readi32(b, 36) ~= 0, version = buffer.readi32(b, 40),
-        rev = buffer.readi32(b, 44), len_b = buffer.readi32(b, 48), len_c = buffer.readi32(b, 52), done = buffer.readi32(b, 56), failed = buffer.readi32(b, 60), restart = buffer.readi32(b, 64) ~= 0 }
+        rev = buffer.readi32(b, 44), len_b = buffer.readi32(b, 48), len_c = buffer.readi32(b, 52), done = buffer.readi32(b, 56), failed = buffer.readi32(b, 60), restart = buffer.readi32(b, 64) ~= 0, blind = buffer.readi32(b, 68) ~= 0 }
 end
 
 -- Options (F4, Mods) ---------------------------------------------------------------------------
@@ -273,7 +273,8 @@ end
 
 -- The DLL reads this line from the script's own storage file. It has to change once a second, or the mouse goes back to the camera.
 local beat, sent, sent_at = math.floor(vise.time.now()) % 1000000, "", -10
--- mode: 0 the mouse is the game's, 1 it is the stick, 2 it is the game's and the stick stays as it is, 3 only up and down are the stick
+-- mode: 0 the mouse is the game's, 1 it is the stick, 2 it is the game's and the stick stays as it is, 3 only up and down are the stick,
+-- 4 the same, and left / right are the right stick, which turns a drone in its own view
 local function tell(mode: number, kind: string?)
     local now = vise.time.clock()
     local ms = BACK[if kind == "heli" then back_heli else back][2]
@@ -552,6 +553,17 @@ local function is_drone(veh: string): boolean
     return DRONES[string.upper(tostring((call("ENTITY::GET_ENTITY_MODEL", "h->u64", veh))))] == true
 end
 
+-- In a drone's own first person view the mouse cannot turn the camera, and so not the drone either.
+local eyes = false
+local function first_person(): boolean
+    local now = call("CAMERA::_IS_IN_FULL_FIRST_PERSON_MODE", "->b") == true or call("CAMERA::IS_GAMEPLAY_CAM_RENDERING", "->b") == false
+    if now ~= eyes then
+        eyes = now
+        log("drone view: " .. if now then "first person" else "third person")
+    end
+    return now
+end
+
 local function pilot(): (string?, string)
     local ped = call("PLAYER::PLAYER_PED_ID", "->h")
     if type(ped) ~= "string" or not vise.native.handle_valid(ped)
@@ -579,6 +591,8 @@ local function pilot(): (string?, string)
     end
     return veh, k
 end
+
+local blind, blind_lines = false, 0 -- for the log: who reads the mouse
 
 -- For the log: what the game does with LMB in this aircraft.
 local FIRE, FIRE2, GAS = vise.joaat("INPUT_VEH_FLY_ATTACK"), vise.joaat("INPUT_VEH_PLANE_ATTACK"), vise.joaat("INPUT_VEH_FLY_THROTTLE_UP")
@@ -769,7 +783,11 @@ vise.on_tick(function(dt: number)
     -- The weapon wheel needs the mouse. (DLLs before 7 cannot hold the stick meanwhile: there it goes to the middle.)
     local wheel = down(wheel_keys)
     -- A drone turns to where the camera looks (measured), so it needs left and right there.
-    tell(if wheel then (if d.version >= 7 then 2 else 0) elseif d.version >= 8 and is_drone(veh) then 3 else 1, k)
+    tell(if wheel then (if d.version >= 7 then 2 else 0) elseif d.version >= 8 and is_drone(veh) then (if d.version >= 9 and first_person() then 4 else 3) else 1, k)
+    if d.blind ~= blind and blind_lines < 30 then
+        blind, blind_lines = d.blind, blind_lines + 1
+        log(if blind then "Tequila let go of the mouse, the DLL reads it alone" else "Tequila has the mouse")
+    end
     watch_fire(veh, dt)
     watch_engine(veh, dt)
     watch_walking(dt)

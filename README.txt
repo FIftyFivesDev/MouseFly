@@ -1,4 +1,4 @@
-Mouse Fly for Tequila 1.0.1
+Mouse Fly for Tequila 1.0.2
 ===========================
 
 Fly planes and helicopters in GTA VI with your mouse. The mouse is a real analog stick, so
@@ -13,7 +13,8 @@ CONTROLS
   W / S                 throttle up / down
   Hold Tab              weapon wheel, the mouse picks the weapon
   Yaw, landing gear     your keys in Tequila (default Q / E and G)
-Drones: moving the mouse left or right turns the drone, up and down tilts it.
+Drones: moving the mouse left or right turns the drone, up and down tilts it, W and S make
+it climb and sink. This works in third person and in first person (drone race).
 In helicopters and drones the stick stays where you put it, so you can fly straight without
 pushing all the time. Move the mouse back to level out.
 
@@ -94,6 +95,8 @@ HOW IT WORKS
 - MouseFly.dll counts the mouse movement that Tequila receives. While you fly, it adds a
   virtual gamepad through Tequila's own SDL3.dll, and the mouse moves its left stick. That
   movement is then kept from the camera, except while you look around or use the wheel.
+  In a drone's first person view left and right move the right stick instead. When Tequila
+  leaves the mouse unread, the DLL reads those messages itself.
 - The DLL reads your key files (bindings.ini and controls.ini). It writes only the five lines
   named above to controls.ini, and only when you choose a key in F4 or switch
   "Key for looking around". It presses no keys and makes no network connections.
@@ -107,6 +110,9 @@ SOURCE AND UPDATES
 https://github.com/FIftyFivesDev/MouseFly
 
 CHANGES
+1.0.2  Fixed: in the first person view of a drone race the mouse did nothing. Left and right
+       now turn the drone, up and down tilt it.
+       To update, close the game and replace both files. Your settings stay.
 1.0.1  New: adjustable dead zone, separate for planes and helicopters, with None.
        Very small mouse movements now count too.
        To update, close the game and replace both files. Your settings stay.

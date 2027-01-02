@@ -1,4 +1,4 @@
-// MouseFly.dll 1.0.1: the mouse as an analog stick while mousefly.luau says that the player is flying.
+// MouseFly.dll 1.0.2: the mouse as an analog stick while mousefly.luau says that the player is flying.
 // Tequila's native version reads all pads through SDL3.dll. This adds a virtual pad there whose left stick is the mouse, so
 // the game moves elevator and ailerons itself. It stands at Tequila's import of GetRawInputData to count the mouse steps, and
 // takes them out of the packet while steering, so that the camera stays where it is.
@@ -17,12 +17,13 @@ typedef struct {
     volatile LONG sx, sy;        // the stick in thousandths: right and nose up are positive
     volatile LONG pad;           // 0 none yet, above 0 there, -1 refused
     volatile LONG steering;      // the mouse steers now: 1 both ways, 2 only up and down
-    volatile LONG version;       // 7: knows "2", the stick held still for the weapon wheel; 8: the key files and all below
+    volatile LONG version;       // 7: knows "2", the stick held still for the weapon wheel; 8: the key files and all below; 9: knows "4"
     volatile LONG rev;           // odd while the texts are being changed
     volatile LONG len_b, len_c;  // bindings.ini at +0x1000, controls.ini at +0x7000, TEXT_MAX bytes at the most
     volatile LONG bind_done;     // the number of the last order carried out
     volatile LONG bind_error;    // 0, or Windows' error of it
     volatile LONG restart;       // controls.ini is not what it was when the game started
+    volatile LONG blind;         // Tequila left the last mouse message unread: the camera gets nothing now
 } Shared;
 #define SHARED_ADDR ((LPVOID)(ULONG_PTR)0x4D4600000000ULL)
 #define PAGE_BYTES 0x10000
@@ -31,10 +32,13 @@ typedef struct {
 #define TEXT_MAX 0x5000
 #define MOUSE_PACKET ((UINT)(sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)))
 #define SETTLE_MS 20000 // ViewMemory takes the same import once, right after the start: come after it
+#define GAME_DEAD 0.205 // the part of a stick that the game ignores (measured)
 #define STALE_MS 2500   // the script writes once a second while flying: without it the mouse is the camera's again
 
 typedef UINT (WINAPI *RawData)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+typedef LRESULT (WINAPI *WindowProc)(HWND, UINT, WPARAM, LPARAM);
 static RawData g_next;
+static WindowProc g_next_proc;
 static Shared *g_page;
 static wchar_t g_file[MAX_PATH], g_root[MAX_PATH];
 static volatile LONG g_fly, g_gain = 3000, g_gain_y = 3000, g_back = 400, g_invert, g_look = 1, g_dead, g_look_key = VK_RBUTTON; // from the script
@@ -96,6 +100,19 @@ static BOOL g_test;
 static volatile LONG g_test_rmb;
 static BOOL looking(void) { return g_look && (g_test ? g_test_rmb != 0 : (GetAsyncKeyState((int)g_look_key) & 0x8000) != 0); }
 
+// A drone in its own first person view: no camera turns it there, the right stick does (measured: full stick, about 95 degrees a second).
+// The stick follows the speed of the mouse and comes back by itself, so the drone stops when the mouse does.
+#define TURN_S 0.2    // seconds for the way back
+#define TURN_GAIN 2.5 // against the roll sensitivity
+static void turn(BOOL on, double step, double dt) {
+    static double stick;
+    stick = on ? stick * exp(-dt / TURN_S) + step * TURN_GAIN : 0;
+    if (stick > 2) stick = 2; // a quick swipe is more than a full stick: what is over is turned afterwards
+    if (stick < -2) stick = -2;
+    double way = fabs(stick) > 1 ? 1 : fabs(stick), out = way > 0.03 ? GAME_DEAD + (1 - GAME_DEAD) * way : 0;
+    g_set_axis(g_joy, 2, (SHORT)lround((stick < 0 ? -out : out) * 32767));
+}
+
 // Tequila's SDL thread asks for the pad's state, some hundred times a second.
 static void update(void *unused) {
     static double x, y;
@@ -117,8 +134,8 @@ static void update(void *unused) {
     if (!checked_in) { checked_in = TRUE; mx = nx; my = ny; } // first look: the steps made on foot do not count
     double dx = (double)(nx - mx), dy = (double)(ny - my);
     mx = nx; my = ny;
-    BOOL hold = g_fly == 2, half = g_fly == 3, fly = g_fly && (hold || !menu), steer = fly && !hold && !looking();
-    InterlockedExchange(&g_page->steering, steer ? (half ? 2 : 1) : 0);
+    BOOL hold = g_fly == 2, half = g_fly >= 3, side = g_fly == 4 || (g_fly == 3 && g_page->blind), fly = g_fly && (hold || !menu), steer = fly && !hold && (side || !looking());
+    InterlockedExchange(&g_page->steering, steer ? (g_fly == 3 ? 2 : 1) : 0);
     if (!fly) x = y = 0;
     else {
         double keep = g_back > 0 ? exp(-dt * 1000.0 / g_back) : 1; // 0: it stays where it is put
@@ -139,6 +156,7 @@ static void update(void *unused) {
     g_page->sy = (LONG)lround(oy * 1000);
     g_set_axis(g_joy, 0, (SHORT)lround(ox * 32767));
     g_set_axis(g_joy, 1, (SHORT)lround(oy * 32767)); // SDL's down is the stick pulled back: nose up
+    turn(fly && side, steer ? dx * g_gain / 1e6 : 0, dt);
 }
 
 static void add_pad(void) {
@@ -159,10 +177,13 @@ static void add_pad(void) {
 }
 
 // ---------------------------------------------------------------- the mouse
+static __thread HRAWINPUT t_read; // the message Tequila read, on this thread
 static UINT WINAPI counted(HRAWINPUT h, UINT what, LPVOID to, PUINT size, UINT header) {
     UINT got = g_next(h, what, to, size, header);
     if (what == RID_INPUT && to && got != (UINT)-1 && got >= MOUSE_PACKET) {
         RAWINPUT r;
+        t_read = h;
+        InterlockedExchange(&g_page->blind, 0);
         memcpy(&r, to, MOUSE_PACKET);
         if (r.header.dwType == RIM_TYPEMOUSE && !(r.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
             InterlockedExchangeAdd(&g_page->x, r.data.mouse.lLastX);
@@ -176,6 +197,25 @@ static UINT WINAPI counted(HRAWINPUT h, UINT what, LPVOID to, PUINT size, UINT h
         }
     }
     return got;
+}
+
+// In some of the game's views (a drone race in first person) Tequila lets go of the mouse and leaves its messages unread. They still
+// come, and end in DefWindowProcW: count them there. Nothing is registered and nobody loses the mouse.
+static LRESULT WINAPI unread(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INPUT) {
+        if ((HRAWINPUT)lp != t_read) {
+            RAWINPUT r;
+            UINT size = sizeof r, got = (g_test ? g_next : GetRawInputData)((HRAWINPUT)lp, RID_INPUT, &r, &size, sizeof(RAWINPUTHEADER));
+            if (got != (UINT)-1 && got >= MOUSE_PACKET && r.header.dwType == RIM_TYPEMOUSE && !(r.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+                InterlockedExchange(&g_page->blind, 1);
+                InterlockedExchangeAdd(&g_page->x, r.data.mouse.lLastX);
+                InterlockedExchangeAdd(&g_page->y, r.data.mouse.lLastY);
+                InterlockedIncrement(&g_page->packets);
+            }
+        }
+        t_read = NULL; // the next message may get the same number
+    }
+    return g_next_proc(w, msg, wp, lp);
 }
 
 // ---------------------------------------------------------------- Tequila's key files
@@ -318,7 +358,7 @@ static void show_files(void) {
 }
 
 // ---------------------------------------------------------------- what the script says
-// scripts\.data\mousefly.json, "fly": "<0 off, 1 on, 2 hold, 3 on, but left and right stay the camera's (a drone turns to it)> <roll gain> <back> <invert> <look> <dead zone> <beat> <look key> <nose gain>",
+// scripts\.data\mousefly.json, "fly": "<0 off, 1 on, 2 hold, 3 on, but left and right stay the camera's (a drone turns to it), 4 the same, and left and right are the right stick (its own first person view)> <roll gain> <back> <invert> <look> <dead zone> <beat> <look key> <nose gain>",
 // "bind": an order for carry_out
 static BOOL string_of(const char *json, const char *name, char *to, size_t room) {
     const char *p = strstr(json, name), *end;
@@ -367,7 +407,7 @@ static DWORD WINAPI worker(LPVOID unused) {
     g_page = (Shared *)VirtualAlloc(SHARED_ADDR, PAGE_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!g_page) return 1;
     memcpy(g_page->tag, "MOUSEFL2", 8);
-    g_page->version = 8;
+    g_page->version = 9;
     HMODULE host = NULL;
     for (int i = 0; i < 3000 && !(host = GetModuleHandleW(L"tequila_native.dll")); i++) Sleep(100); // 5 minutes
     if (!host) { g_page->state = 2; return 0; } // the classic launcher: not supported
@@ -377,6 +417,8 @@ static DWORD WINAPI worker(LPVOID unused) {
     if (!slot || !slot_ready(slot)) { g_page->state = 2; return 0; }
     g_next = (RawData)*slot;
     g_page->state = slot_set(slot, (void *)counted) ? 1 : 2;
+    void **proc = import_slot(host, "user32.dll", "DefWindowProcW");
+    if (g_page->state == 1 && proc && slot_ready(proc)) { g_next_proc = (WindowProc)*proc; slot_set(proc, (void *)unread); }
     while (g_page->state == 1) { read_script(); show_files(); Sleep(g_test ? 10 : 50); }
     return 0;
 }
